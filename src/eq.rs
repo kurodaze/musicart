@@ -125,14 +125,12 @@ impl Preset {
 fn custom(gains: [i8; 5], rate: f64) -> Vec<Biquad> {
     let top = gains.iter().copied().max().unwrap_or(0);
     let want = gains.map(|g| f64::from(g - top));
-    let filters = |set: [f64; 5]| -> Vec<Biquad> {
-        (0..5)
-            .map(|i| match i {
-                0 => Biquad::low_shelf(rate, SHELVES.0, set[0]),
-                4 => Biquad::high_shelf(rate, SHELVES.1, set[4]),
-                _ => Biquad::peak(rate, BANDS[i].1, set[i], BAND_Q),
-            })
-            .collect()
+    let filters = |set: [f64; 5]| -> [Biquad; 5] {
+        std::array::from_fn(|i| match i {
+            0 => Biquad::low_shelf(rate, SHELVES.0, set[0]),
+            4 => Biquad::high_shelf(rate, SHELVES.1, set[4]),
+            _ => Biquad::peak(rate, BANDS[i].1, set[i], BAND_Q),
+        })
     };
     let mut set = want;
     for _ in 0..20 {
@@ -142,7 +140,7 @@ fn custom(gains: [i8; 5], rate: f64) -> Vec<Biquad> {
             set[i] += want[i] - got;
         }
     }
-    filters(set)
+    filters(set).to_vec()
 }
 
 /// The most the filters together raise any frequency, in dB.
@@ -284,6 +282,22 @@ pub fn open(stream: AudioStream<Box<dyn MediaSource>>, preset: Preset) -> Result
     Ok(RawAdapter::new(source, rate, channels).into())
 }
 
+/// Decoded, filtered audio as interleaved little-endian f32 PCM, the format RawAdapter takes.
+struct Equalized {
+    track: u32,
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    time_base: Option<TimeBase>,
+    rate: u32,
+    channels: usize,
+    chain: Chain,
+    samples: Option<SampleBuffer<f32>>,
+    out: Vec<u8>,
+    at: usize,
+    /// frames still to drop after a seek, which lands at the packet before the target
+    skip: u64,
+}
+
 impl Equalized {
     fn new(input: Box<dyn MediaSource>, preset: Preset) -> Result<Equalized, String> {
         let source = MediaSourceStream::new(input, Default::default());
@@ -325,25 +339,7 @@ impl Equalized {
             skip: 0,
         })
     }
-}
 
-/// Decoded, filtered audio as interleaved little-endian f32 PCM, the format RawAdapter takes.
-struct Equalized {
-    track: u32,
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
-    time_base: Option<TimeBase>,
-    rate: u32,
-    channels: usize,
-    chain: Chain,
-    samples: Option<SampleBuffer<f32>>,
-    out: Vec<u8>,
-    at: usize,
-    /// frames still to drop after a seek, which lands at the packet before the target
-    skip: u64,
-}
-
-impl Equalized {
     /// Decodes and filters the next packet into `out`. False at the end of the stream.
     fn fill(&mut self) -> io::Result<bool> {
         self.out.clear();
@@ -503,48 +499,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// A real stream: `MUSICART_WEBM=track.webm cargo test -- --ignored`
-    #[test]
-    #[ignore]
-    fn seeks_land_on_the_sample() {
-        let path = std::env::var("MUSICART_WEBM").expect("MUSICART_WEBM");
-        let open = || {
-            let file = std::fs::File::open(&path).unwrap();
-            Equalized::new(Box::new(file), Preset::Off).unwrap()
-        };
-        let pcm = |source: &mut Equalized, frames: usize| {
-            let mut bytes = vec![0; frames * 4 * source.channels];
-            source.read_exact(&mut bytes).unwrap();
-            bytes
-                .chunks(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect::<Vec<_>>()
-        };
-        let mut whole = open();
-        let (rate, channels) = (whole.rate as usize, whole.channels);
-        let expected = pcm(&mut whole, 57 * rate);
-        let mut seeked = open();
-        // as RawAdapter asks: 16 header bytes, then 56 seconds of frames
-        let at = seeked
-            .seek(SeekFrom::Start(16 + (56 * rate * 4 * channels) as u64))
-            .unwrap();
-        assert_eq!(at, (56 * rate * 4 * channels) as u64);
-        let got = pcm(&mut seeked, rate);
-        // the decoder needs a moment to settle after a seek, so compare the last half second
-        let tail = rate / 2 * channels;
-        let diff = expected[expected.len() - tail..]
-            .iter()
-            .zip(&got[got.len() - tail..])
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(diff < 0.01, "after seeking, samples differ by up to {diff}");
-        let mut rest = Vec::new();
-        whole.read_to_end(&mut rest).unwrap();
-        let seconds = (57 * rate * 4 * channels + rest.len()) as f64 / (rate * 4 * channels) as f64;
-        println!(
-            "{seconds:.2}s of audio at {rate} Hz, {channels} channels, max diff after seek {diff}"
-        );
     }
 }

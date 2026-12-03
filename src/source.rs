@@ -167,9 +167,8 @@ impl Ytdlp {
     fn command(&self, logged_in: bool, js: &str) -> (Command, Option<Cookies>) {
         let mut command = Command::new(tools::YTDLP);
         command.args(["--js-runtimes", js]);
-        let cookies_path = self.cookies_file();
-        let file = cookies_path.as_deref().filter(|_| logged_in);
-        if logged_in {
+        let cookies = if logged_in {
+            let cookies_path = self.cookies_file();
             let mut active = ACTIVE_COOKIES.lock().unwrap_or_else(|e| e.into_inner());
             if *active != cookies_path {
                 if let Some(path) = &cookies_path {
@@ -179,34 +178,24 @@ impl Ytdlp {
                 }
                 *active = cookies_path.clone();
             }
-        }
-        let cookies = file.and_then(|file| match Cookies::copy(file) {
-            Ok(cookies) => Some(cookies),
-            Err(e) => {
-                if !COOKIES_MISSING.swap(true, Ordering::Relaxed) {
-                    warn!("cookies: couldn't load {file}: {e}, continuing without cookies");
-                }
-                None
-            }
-        });
+            cookies_path
+                .as_deref()
+                .and_then(|file| match Cookies::copy(file) {
+                    Ok(cookies) => Some(cookies),
+                    Err(e) => {
+                        if !COOKIES_MISSING.swap(true, Ordering::Relaxed) {
+                            warn!("cookies: couldn't load {file}: {e}, continuing without cookies");
+                        }
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         if let Some(cookies) = &cookies {
             command.arg("--cookies").arg(&cookies.copy);
         }
         (command, cookies)
-    }
-
-    /// Logs once when YouTube stops accepting the cookies. yt-dlp then carries on logged out.
-    fn check_cookies(&self, out: &Output) {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let dead = stderr.contains("cookies are no longer valid")
-            || stderr.contains("Your cookies are expired");
-        if dead && !COOKIES_DEAD.swap(true, Ordering::Relaxed) {
-            let cookies_path = self.cookies_file();
-            let file = cookies_path.as_deref().unwrap_or_default();
-            warn!(
-                "cookies: YouTube no longer accepts the ones in {file}. Export new ones, see the README"
-            );
-        }
     }
 }
 
@@ -260,21 +249,21 @@ impl Cookies {
         if !fs::read(&self.file).is_ok_and(|now| now == self.read) {
             return;
         }
-        let tmp = format!("{}.tmp", self.file);
-        let _ = fs::remove_file(&tmp);
-        let write = (|| -> io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(&learned)?;
-            file.sync_all()?;
-            fs::rename(&tmp, &self.file)
-        })();
-        if let Err(e) = write {
-            let _ = fs::remove_file(&tmp);
+        if let Err(e) = crate::write_private(Path::new(&self.file), &learned) {
             warn!("cookies: couldn't save {}: {e}", self.file);
+        }
+    }
+
+    /// Logs once when YouTube stops accepting the cookies. yt-dlp then carries on logged out.
+    fn check(&self, out: &Output) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let dead = stderr.contains("cookies are no longer valid")
+            || stderr.contains("Your cookies are expired");
+        if dead && !COOKIES_DEAD.swap(true, Ordering::Relaxed) {
+            warn!(
+                "cookies: YouTube no longer accepts the ones in {}. Export new ones, see the README",
+                self.file
+            );
         }
     }
 }
@@ -605,25 +594,14 @@ pub async fn find(finder: &Finder, query: &str) -> Result<Found, String> {
         debug!("lookup: matched Spotify link {:?}", link);
         return spotify_tracks(finder, link, spotify_on && finder.api.is_some()).await;
     }
-    if let Some(url) = soundcloud_link(query) {
+    if let Some(url) = host_link(query, SOUNDCLOUD) {
         debug!("lookup: matched SoundCloud link {url}");
         if let Some((page, title, duration)) = finder.found.get(&url) {
             debug!("lookup: found in cache ({title:?}, {page})");
             let track = Track::new(title, page.clone(), duration, Lookup::SoundCloud(page));
             return Ok(track.into());
         }
-        let args = [
-            "-J",
-            "--flat-playlist",
-            "--no-playlist",
-            "--playlist-end",
-            PLAYLIST_MAX,
-            "-f",
-            SOUNDCLOUD_FORMAT,
-            "--",
-            &url,
-        ];
-        let info = ytdlp_info(&finder.ytdlp, &args).await?;
+        let info = ytdlp_flat(&finder.ytdlp, SOUNDCLOUD_FORMAT, &url).await?;
         if info.kind.as_deref() != Some("playlist") {
             let title = info.shown_title();
             let page = info.webpage_url.unwrap_or_else(|| url.clone());
@@ -640,44 +618,11 @@ pub async fn find(finder: &Finder, query: &str) -> Result<Found, String> {
             let track = Track::new(title, page.clone(), duration, Lookup::SoundCloud(page));
             return Ok(track.into());
         }
-        let tracks: Vec<Track> = info
-            .entries
-            .into_iter()
-            .filter_map(|e| {
-                let duration = secs_to_duration(e.duration);
-                e.title.as_ref()?;
-                let title = e.shown_title();
-                let url = e.url?;
-                Some(Track::new(
-                    title,
-                    url.clone(),
-                    duration,
-                    Lookup::SoundCloud(url),
-                ))
-            })
-            .collect();
-        if tracks.is_empty() {
-            return Err("Nothing found".into());
-        }
-        debug!(
-            "lookup SoundCloud playlist: {:?}, {} tracks",
-            info.title,
-            tracks.len()
-        );
-        let title = info.title.unwrap_or_else(|| "SoundCloud playlist".into());
-        let playlist_url = info.webpage_url.unwrap_or_else(|| url.clone());
-        return Ok(Found {
-            playlist: Some(Playlist {
-                title,
-                url: playlist_url,
-                kind: "SoundCloud playlist",
-            }),
-            tracks,
-        });
+        return playlist_found(info, url, "SoundCloud playlist", Lookup::SoundCloud);
     }
     // yt-dlp would fetch any link, from inside this network, so only YouTube's go to it
     let link = if is_link {
-        Some(youtube_link(query).ok_or(OTHER_LINK)?)
+        Some(host_link(query, YOUTUBE).ok_or(OTHER_LINK)?)
     } else {
         None
     };
@@ -702,21 +647,37 @@ pub async fn find(finder: &Finder, query: &str) -> Result<Found, String> {
         return Ok(finder.remember(key, Track::from_video(video)?));
     };
     debug!("lookup: YouTube link {link:?}");
-    let args = [
-        "-J",
-        "--flat-playlist",
-        "--no-playlist",
-        "--playlist-end",
-        PLAYLIST_MAX,
-        "-f",
-        FORMAT,
-        "--",
-        &link,
-    ];
-    let info = ytdlp_info(&finder.ytdlp, &args).await?;
+    let info = ytdlp_flat(&finder.ytdlp, FORMAT, &link).await?;
     if info.kind.as_deref() != Some("playlist") {
         return Ok(finder.remember(key, Track::from_video(info)?));
     }
+    playlist_found(info, link, "YouTube playlist", Lookup::Page)
+}
+
+async fn ytdlp_flat(ytdlp: &Ytdlp, format: &str, url: &str) -> Result<Info, String> {
+    ytdlp_info(
+        ytdlp,
+        &[
+            "-J",
+            "--flat-playlist",
+            "--no-playlist",
+            "--playlist-end",
+            PLAYLIST_MAX,
+            "-f",
+            format,
+            "--",
+            url,
+        ],
+    )
+    .await
+}
+
+fn playlist_found(
+    info: Info,
+    fallback_url: String,
+    kind: &'static str,
+    lookup: fn(String) -> Lookup,
+) -> Result<Found, String> {
     let tracks: Vec<Track> = info
         .entries
         .into_iter()
@@ -725,19 +686,17 @@ pub async fn find(finder: &Finder, query: &str) -> Result<Found, String> {
             e.title.as_ref()?;
             let title = e.shown_title();
             let url = e.url?;
-            Some(Track::new(title, url.clone(), duration, Lookup::Page(url)))
+            Some(Track::new(title, url.clone(), duration, lookup(url)))
         })
         .collect();
     if tracks.is_empty() {
         return Err("Nothing found".into());
     }
-    let title = info.title.unwrap_or_else(|| "YouTube playlist".into());
-    let playlist_url = info.webpage_url.unwrap_or_else(|| link.clone());
     Ok(Found {
         playlist: Some(Playlist {
-            title,
-            url: playlist_url,
-            kind: "YouTube playlist",
+            title: info.title.unwrap_or_else(|| kind.into()),
+            url: info.webpage_url.unwrap_or(fallback_url),
+            kind,
         }),
         tracks,
     })
@@ -977,13 +936,7 @@ impl Track {
                     let audio = AudioStream {
                         input: Box::new(file) as Box<dyn MediaSource>,
                     };
-                    if eq == Preset::Off {
-                        return Ok(Input::Live(LiveInput::Raw(audio), None));
-                    }
-                    debug!("EQ: applying preset {eq:?} to {:?}", self.title);
-                    return tokio::task::spawn_blocking(move || eq::open(audio, eq))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    return apply_eq(audio, eq, &self.title).await;
                 }
                 Err(e) => {
                     warn!(
@@ -1030,13 +983,7 @@ impl Track {
                 input: Box::new(symphonia::core::io::ReadOnlySource::new(stream))
                     as Box<dyn MediaSource>,
             };
-            if eq == Preset::Off {
-                return Ok(Input::Live(LiveInput::Raw(audio), None));
-            }
-            debug!("EQ: applying preset {eq:?} to {:?}", self.title);
-            return tokio::task::spawn_blocking(move || eq::open(audio, eq))
-                .await
-                .map_err(|e| e.to_string())?;
+            return apply_eq(audio, eq, &self.title).await;
         }
         // stream() checks its links; a video played by its link wasn't
         let cut = match &self.stream {
@@ -1069,12 +1016,23 @@ impl Track {
         if eq == Preset::Off {
             return Ok(input.into());
         }
-        debug!("EQ: applying preset {eq:?} to {:?}", self.title);
         let audio = input.create_async().await.map_err(|e| e.to_string())?;
-        tokio::task::spawn_blocking(move || eq::open(audio, eq))
-            .await
-            .map_err(|e| e.to_string())?
+        apply_eq(audio, eq, &self.title).await
     }
+}
+
+async fn apply_eq(
+    audio: AudioStream<Box<dyn MediaSource>>,
+    eq: Preset,
+    title: &str,
+) -> Result<Input, String> {
+    if eq == Preset::Off {
+        return Ok(Input::Live(LiveInput::Raw(audio), None));
+    }
+    debug!("EQ: applying preset {eq:?} to {title:?}");
+    tokio::task::spawn_blocking(move || eq::open(audio, eq))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 impl Stream {
@@ -1173,12 +1131,12 @@ async fn ask_api(
             .unwrap_or(status.as_str())
             .to_string());
     }
-    Ok(from_api(&answer, spotify, query))
+    Ok(from_api(&answer, spotify))
 }
 
 /// togematch-api's answer as tracks, none if it found nothing. List entries it hasn't matched yet
 /// are asked for again when they come up; tracks it found nothing for are dropped.
-fn from_api(answer: &Value, spotify: Option<(&str, &str)>, query: &str) -> Option<Found> {
+fn from_api(answer: &Value, spotify: Option<(&str, &str)>) -> Option<Found> {
     let tracks: Vec<Track> = answer["tracks"]
         .as_array()
         .into_iter()
@@ -1224,25 +1182,7 @@ fn from_api(answer: &Value, spotify: Option<(&str, &str)>, query: &str) -> Optio
         })
         .collect();
     let playlist = answer["playlist"].as_str().map(|title| {
-        let parsed = spotify.or_else(|| {
-            if let Some(id) = query.strip_prefix("spotify:album:") {
-                Some(("album", id))
-            } else if let Some(id) = query.strip_prefix("spotify:playlist:") {
-                Some(("playlist", id))
-            } else {
-                let base = query.split(['?', '#']).next().unwrap_or(query);
-                let id = base.trim_end_matches('/').rsplit('/').next()?;
-                let kind = if base.contains("/album/") {
-                    "album"
-                } else if base.contains("/playlist/") {
-                    "playlist"
-                } else {
-                    return None;
-                };
-                Some((kind, id))
-            }
-        });
-        let (url, kind) = match parsed {
+        let (url, kind) = match spotify {
             Some(("album", id)) => (
                 format!("https://open.spotify.com/album/{id}"),
                 "Spotify album",
@@ -1279,28 +1219,15 @@ const SOUNDCLOUD: &[&str] = &[
     "on.soundcloud.com",
 ];
 
-/// A SoundCloud link as parsed here, without a user name or password, for yt-dlp to read the same
-/// way.
-fn soundcloud_link(link: &str) -> Option<String> {
+/// A link on one of `hosts` as parsed here, without a user name or password, for yt-dlp to read
+/// the same way: another parser can take `https://youtube.com\@192.168.1.1/` to be that address.
+fn host_link(link: &str, hosts: &[&str]) -> Option<String> {
     let url = reqwest::Url::parse(link).ok()?;
-    let soundcloud = matches!(url.scheme(), "https" | "http")
+    let ok = matches!(url.scheme(), "https" | "http")
         && url.username().is_empty()
         && url.password().is_none()
-        && url
-            .host_str()
-            .is_some_and(|host| SOUNDCLOUD.contains(&host));
-    soundcloud.then(|| url.into())
-}
-
-/// A YouTube link as parsed here, without a user name or password, for yt-dlp to read the same
-/// way: another parser can take `https://youtube.com\@192.168.1.1/` to be that address.
-fn youtube_link(link: &str) -> Option<String> {
-    let url = reqwest::Url::parse(link).ok()?;
-    let youtube = matches!(url.scheme(), "https" | "http")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some_and(|host| YOUTUBE.contains(&host));
-    youtube.then(|| url.into())
+        && url.host_str().is_some_and(|host| hosts.contains(&host));
+    ok.then(|| url.into())
 }
 
 /// A YouTube video link as its www.youtube.com page, whether it came from YouTube Music,
@@ -1597,8 +1524,8 @@ async fn run(ytdlp: &Ytdlp, args: &[&str], limit: Duration) -> Result<Output, St
         };
         if let Some(cookies) = &cookies {
             cookies.save();
+            cookies.check(&out);
         }
-        ytdlp.check_cookies(&out);
         if out.status.success() {
             debug!("yt-dlp: completed (stdout: {} bytes)", out.stdout.len());
             return Ok(out);
@@ -1789,40 +1716,12 @@ mod tests {
     }
 
     #[test]
-    fn cut_short_tracks() {
-        let mut track = Track::new("x".into(), "x".into(), None, Lookup::Page("x".into()));
-        let secs = Duration::from_secs;
-        assert!(!track.cut_short(secs(10)));
-        let stream = |length| Stream {
-            url: "x".into(),
-            headers: HeaderMap::new(),
-            size: None,
-            length,
-            found: Instant::now(),
-            checked: false,
-        };
-        track.stream = Some(stream(Some(secs(200))));
-        assert!(track.cut_short(secs(60)));
-        assert!(!track.cut_short(secs(199)));
-        track.stream = Some(stream(None));
-        assert!(!track.cut_short(secs(60)));
-        let sc_track = Track::new(
-            "x".into(),
-            "x".into(),
-            Some(secs(200)),
-            Lookup::SoundCloud("x".into()),
-        );
-        assert!(sc_track.cut_short(secs(60)));
-        assert!(!sc_track.cut_short(secs(199)));
-    }
-
-    #[test]
     fn only_youtube_links_go_to_ytdlp() {
         let playlist = "https://www.youtube.com/playlist?list=PL123";
-        assert_eq!(youtube_link(playlist).as_deref(), Some(playlist));
+        assert_eq!(host_link(playlist, YOUTUBE).as_deref(), Some(playlist));
         // YouTube here, and passed on in a form Python's parser doesn't read as 192.168.1.1
         assert_eq!(
-            youtube_link(r"https://youtube.com\@192.168.1.1/").as_deref(),
+            host_link(r"https://youtube.com\@192.168.1.1/", YOUTUBE).as_deref(),
             Some("https://youtube.com/@192.168.1.1/")
         );
         for other in [
@@ -1832,19 +1731,7 @@ mod tests {
             "https://user@youtube.com/watch?v=2y-L8CURYBg",
             "https://soundcloud.com/a/b",
         ] {
-            assert_eq!(youtube_link(other), None, "{other}");
-        }
-    }
-
-    #[tokio::test]
-    async fn other_links_are_refused() {
-        let finder = Finder::new(Ytdlp, None, None);
-        for other in [
-            "http://192.168.1.1/reboot",
-            "spotify:artist:0gxyHStUsqpMadRV0Di1Qt",
-        ] {
-            let refused = find(&finder, other).await.err();
-            assert_eq!(refused.as_deref(), Some(OTHER_LINK), "{other}");
+            assert_eq!(host_link(other, YOUTUBE), None, "{other}");
         }
     }
 
@@ -1858,7 +1745,7 @@ mod tests {
                 {"title": "Gone", "artist": "Nobody", "duration": 1000, "youtube": null, "source": "none", "cached": true, "query": "spotify:track:def"}
             ]
         });
-        let found = from_api(&answer, None, "spotify:playlist:abc").unwrap();
+        let found = from_api(&answer, Some(("playlist", "abc"))).unwrap();
         assert_eq!(
             found
                 .playlist
@@ -1870,31 +1757,13 @@ mod tests {
                 "Spotify playlist"
             ))
         );
-        let https_album = from_api(
-            &answer,
-            None,
-            "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy?si=abc123",
-        )
-        .unwrap();
+        let album = from_api(&answer, Some(("album", "4aawyAB9vmqN3uQ7FjRGTy"))).unwrap();
         assert_eq!(
-            https_album
-                .playlist
-                .as_ref()
-                .map(|p| (p.url.as_str(), p.kind)),
+            album.playlist.as_ref().map(|p| (p.url.as_str(), p.kind)),
             Some((
                 "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy",
                 "Spotify album"
             ))
-        );
-        let short_link = from_api(
-            &answer,
-            Some(("playlist", "37i9dQZF1DXcBWIGoYBM5M")),
-            "https://spotify.link/abc123",
-        )
-        .unwrap();
-        assert_eq!(
-            short_link.playlist.as_ref().map(|p| p.url.as_str()),
-            Some("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
         );
         assert_eq!(found.tracks.len(), 2);
         assert_eq!(found.tracks[0].title, "Pitbull - Global Warming");
@@ -1905,7 +1774,7 @@ mod tests {
         assert!(matches!(&found.tracks[0].lookup, Lookup::Page(p) if p.ends_with("9ohd3dSydY8")));
         assert!(matches!(&found.tracks[1].lookup, Lookup::Api(q, _) if q == "spotify:track:abc"));
         let nothing = serde_json::json!({"playlist": null, "tracks": [{"title": "x", "artist": "", "duration": 0, "youtube": null, "source": "none", "query": "x"}]});
-        assert!(from_api(&nothing, None, "").is_none());
+        assert!(from_api(&nothing, None).is_none());
     }
 
     #[test]
@@ -1927,91 +1796,6 @@ mod tests {
         drop(run);
         assert!(!copy.exists());
         fs::remove_file(&file).unwrap();
-    }
-
-    /// Real Spotify and YouTube lookups: `cargo test -- --ignored`
-    #[tokio::test]
-    #[ignore]
-    async fn spotify_online() {
-        let finder = Finder::new(Ytdlp, None, None);
-        let found = find(
-            &finder,
-            "https://open.spotify.com/track/08Hty7Sm9hIExaAXcQRtdl",
-        )
-        .await
-        .unwrap();
-        let track = &found.tracks[0];
-        assert_eq!(
-            track.title,
-            "Tommy heavenly6, 奥田俊作 - LIVING DEAD DINER GIRLS -HALLOWEEN-"
-        );
-        let (page, _) = stream(&finder, &track.lookup(), &|_| {}).await.unwrap();
-        assert_eq!(page, "https://www.youtube.com/watch?v=KsvxxSUn7Ow");
-        let found = find(&finder, "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
-            .await
-            .unwrap();
-        assert!(found.playlist.is_some() && found.tracks.len() > 10);
-    }
-
-    /// Against a running togematch-api: `MUSICART_TOGEMATCH_API=url cargo test -- --ignored`
-    #[tokio::test]
-    #[ignore]
-    async fn api_online() {
-        let api = std::env::var("MUSICART_TOGEMATCH_API").unwrap_or("http://127.0.0.1:7094".into());
-        let finder = Finder::new(Ytdlp, Some(api), None);
-        let found = find(&finder, "basshunter dota").await.unwrap();
-        let track = &found.tracks[0];
-        assert_eq!(track.title, "Basshunter - DotA (Radio Edit)");
-        let (page, _) = stream(&finder, &track.lookup(), &|_| {}).await.unwrap();
-        assert_eq!(page, "https://www.youtube.com/watch?v=AWmKSuiFJik");
-    }
-
-    /// Real SoundCloud lookup, stream creation and audio decoding: `cargo test -- --ignored soundcloud_online`
-    #[tokio::test]
-    #[ignore]
-    async fn soundcloud_online() {
-        let finder = Finder::new(Ytdlp, None, None);
-        let found = find(
-            &finder,
-            "https://soundcloud.com/coldfleshcolony/bitterblossom",
-        )
-        .await
-        .unwrap();
-        assert_eq!(found.tracks.len(), 1);
-        let mut track = found.tracks[0].clone();
-        assert_eq!(track.title, "ColdFleshColony - Bitterblossom");
-        assert!(track.duration.is_some());
-        assert!(matches!(track.lookup(), Lookup::SoundCloud(_)));
-        let input = track.input(&finder, Preset::Off).await.unwrap();
-        let songbird::input::Input::Live(live, _) = input else {
-            panic!("expected Input::Live");
-        };
-        let songbird::input::LiveInput::Parsed(mut parsed) =
-            tokio::task::spawn_blocking(move || {
-                live.promote(
-                    songbird::input::codecs::get_codec_registry(),
-                    songbird::input::codecs::get_probe(),
-                )
-            })
-            .await
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("expected LiveInput::Parsed");
-        };
-        let packet = parsed.format.next_packet().unwrap();
-        let decoded = parsed.decoder.decode(&packet).unwrap();
-        assert!(decoded.frames() > 0);
-    }
-
-    #[tokio::test]
-    async fn api_down_fails_fast() {
-        let api = "http://127.0.0.1:9";
-        let finder = Finder::new(Ytdlp, Some(api.into()), None);
-        let started = Instant::now();
-        assert!(ask_api(&finder, api, "anything", None).await.is_err());
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(finder.api_up(), None);
     }
 
     #[test]

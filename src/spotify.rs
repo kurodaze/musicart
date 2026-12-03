@@ -15,9 +15,8 @@ use librespot_metadata::track::Track;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
@@ -141,7 +140,12 @@ impl Spotify {
     /// Keeps a refresh token, in the login file too so it lasts past a restart.
     fn keep(&self, refresh: &str) {
         *self.refresh.lock().unwrap() = Some(refresh.into());
-        if let Err(e) = save(&self.login, refresh) {
+        if let Err(e) = serde_json::to_vec(&Login {
+            refresh_token: refresh.into(),
+        })
+        .map_err(io::Error::from)
+        .and_then(|bytes| crate::write_private(&self.login, &bytes))
+        {
             warn!(
                 "Spotify: couldn't save the login to {}, so it only lasts until a restart: {e}",
                 self.login.display()
@@ -251,7 +255,8 @@ impl Spotify {
             opened = self.first_that_opens(&session, &files).await;
             playable.files.extend(files);
         }
-        self.playable.put(id.to_string(), playable.clone());
+        let length = playable.length;
+        self.playable.put(id.to_string(), playable);
         let (key, audio) = opened?;
 
         let controller = audio
@@ -264,7 +269,7 @@ impl Spotify {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("couldn't read its audio: {e}"))?;
-        Ok((file, playable.length))
+        Ok((file, length))
     }
 
     /// The best of these files the plan grants a key for.
@@ -544,31 +549,6 @@ fn plan_is_premium(state: &Value) -> bool {
 async fn json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T, String> {
     let text = response.text().await.map_err(|e| e.to_string())?;
     serde_json::from_str(&text).map_err(|e| e.to_string())
-}
-
-/// Writes the login atomically and readable by this user only.
-fn save(path: &Path, refresh_token: &str) -> io::Result<()> {
-    let text = serde_json::to_string(&Login {
-        refresh_token: refresh_token.into(),
-    })?;
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let write = (|| -> io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write
 }
 
 /// A decrypted Spotify audio file, seen from where its Ogg stream starts.

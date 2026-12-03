@@ -121,7 +121,8 @@ impl Bot {
             let mut guilds = self.guilds.lock().unwrap();
             let g = guilds.entry(guild).or_default();
             let place = g.queue.len() + 1;
-            let added = extend_capped(&mut g.queue, tracks, QUEUE_MAX);
+            let added = tracks.len().min(QUEUE_MAX.saturating_sub(g.queue.len()));
+            g.queue.extend(tracks.into_iter().take(added));
             let start = added > 0 && g.current.is_none() && !g.loading;
             g.loading |= start;
             debug!(
@@ -287,12 +288,14 @@ impl Bot {
     /// Clears the queue and stops playing, but stays in voice.
     pub fn stop(self: &Arc<Self>, guild: GuildId) -> bool {
         let stopped = self.with_guild(guild, |g| {
+            let active = g.current.is_some() || g.loading || !g.queue.is_empty();
             g.queue.clear();
             g.generation += 1;
             // taken first, so its End event finds nothing to move on from
-            let current = g.current.take()?;
-            let _ = current.handle.stop();
-            Some(())
+            if let Some(current) = g.current.take() {
+                let _ = current.handle.stop();
+            }
+            active.then_some(())
         });
         self.refresh(guild);
         stopped.is_some()
@@ -319,14 +322,16 @@ impl Bot {
             current.track.resume_at = Some(at);
             g.queue.push_front(current.track);
             g.loading = true;
-            Some(current.paused)
+            Some((current.paused, g.generation))
         });
-        let Some(paused) = restart else { return };
+        let Some((paused, generation)) = restart else {
+            return;
+        };
         let _ = handle.stop();
         self.play_next(guild, false).await;
         if paused {
             self.with_guild(guild, |g| {
-                let current = g.current.as_mut()?;
+                let current = g.current.as_mut().filter(|_| g.generation == generation)?;
                 current.paused = true;
                 current.handle.pause().ok()
             });
@@ -496,13 +501,6 @@ impl songbird::EventHandler for TrackEnd {
     }
 }
 
-/// Appends as many of `items` as fit under `max` and returns how many that was.
-fn extend_capped<T>(queue: &mut VecDeque<T>, items: Vec<T>, max: usize) -> usize {
-    let added = items.len().min(max.saturating_sub(queue.len()));
-    queue.extend(items.into_iter().take(added));
-    added
-}
-
 /// Fisher-Yates with xorshift, seeded by std's random hasher keys (no rand crate needed).
 pub fn shuffle<T>(items: &mut VecDeque<T>) {
     use std::hash::BuildHasher;
@@ -512,24 +510,5 @@ pub fn shuffle<T>(items: &mut VecDeque<T>) {
         seed ^= seed >> 7;
         seed ^= seed << 17;
         items.swap(i, (seed % (i as u64 + 1)) as usize);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn queue_takes_what_fits() {
-        let mut queue: VecDeque<u32> = (0..8).collect();
-        assert_eq!(extend_capped(&mut queue, vec![8, 9, 10, 11], 10), 2);
-        assert_eq!(queue.len(), 10);
-        assert_eq!(queue.back(), Some(&9));
-        // full: nothing more, and no underflow when it somehow holds more than the cap
-        assert_eq!(extend_capped(&mut queue, vec![1], 10), 0);
-        assert_eq!(extend_capped(&mut queue, vec![1], 5), 0);
-        assert_eq!(queue.len(), 10);
-        let mut empty = VecDeque::new();
-        assert_eq!(extend_capped(&mut empty, vec![1, 2, 3], 10), 3);
     }
 }

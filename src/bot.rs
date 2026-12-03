@@ -10,15 +10,16 @@ use serenity::all::{
     CreateButton, CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter,
     CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
     CreateMessage, EditInteractionResponse, EditMessage, EventHandler, GatewayIntents, GuildId,
-    Http, Interaction, Message, MessageId, Ready, RoleId, ShardManager, ShardMessenger,
-    UnavailableGuild, UserId, VoiceState,
+    Http, Interaction, InteractionContext, Message, MessageId, Ready, RoleId, ShardManager,
+    ShardMessenger, UnavailableGuild, UserId, VoiceState,
 };
 use serenity::async_trait;
 use songbird::driver::Bitrate;
+use songbird::tracks::TrackHandle;
 use songbird::{SerenityInit, Songbird};
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
@@ -73,31 +74,24 @@ const ALIASES: &[(&str, &str)] = &[
 ];
 /// Open to everyone when DJ roles are set.
 const OPEN: &[&str] = &["play", "queue", "nowplaying", "help", "ping"];
-/// Every command name, verified against [`commands`] by `command_lists_match`.
-const COMMANDS: &[&str] = &[
-    "play",
-    "skip",
-    "prev",
-    "replay",
-    "queue",
-    "nowplaying",
-    "pause",
-    "resume",
-    "stop",
-    "clear",
-    "remove",
-    "shuffle",
-    "loop",
-    "seek",
-    "volume",
-    "eq",
-    "disconnect",
-    "help",
-    "ping",
-];
+/// Every command name, derived once from [`commands`].
+static COMMAND_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    commands()
+        .iter()
+        .filter_map(|c| {
+            serde_json::to_value(c).ok()?["name"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect()
+});
 
 fn commands() -> Vec<CreateCommand> {
-    let command = |name: &str, description: &str| CreateCommand::new(name).description(description);
+    let command = |name: &str, description: &str| {
+        CreateCommand::new(name)
+            .description(description)
+            .contexts(vec![InteractionContext::Guild])
+    };
     let option =
         |kind, name: &str, description: &str| CreateCommandOption::new(kind, name, description);
     vec![
@@ -216,10 +210,10 @@ impl EventHandler for Handler {
             ready.user.tag(),
             ready.guilds.len()
         );
-        let _ = bot.user.set(ready.user.id);
+        let first_ready = bot.user.set(ready.user.id).is_ok();
         let _ = bot.shard.set(ctx.shard.clone());
         let _ = bot.http.set(ctx.http.clone());
-        if let Err(e) = Command::set_global_commands(&ctx.http, commands()).await {
+        if first_ready && let Err(e) = Command::set_global_commands(&ctx.http, commands()).await {
             error!("{}: couldn't register commands: {e}", bot.name);
         }
     }
@@ -420,7 +414,7 @@ impl Reply {
             Said::Queue(embed, row) => (None, Some(*embed), row, true, None),
         };
         let has_buttons = row.is_some();
-        let rows = row.into_iter().collect::<Vec<_>>();
+        let rows: Vec<_> = row.into_iter().collect();
         match self {
             Reply::Text {
                 http,
@@ -430,12 +424,9 @@ impl Reply {
             } => {
                 let message_id = match *sent {
                     Some(message) => {
-                        let mut edit = EditMessage::new()
+                        let edit = EditMessage::new()
                             .content(text.unwrap_or_default())
                             .allowed_mentions(none());
-                        if let Some(e) = embed {
-                            edit = edit.embed(e).components(rows);
-                        }
                         channel.edit_message(&**http, message, edit).await?;
                         message
                     }
@@ -454,20 +445,21 @@ impl Reply {
                         message_id
                     }
                 };
-                if has_buttons {
+                if has_buttons || delete_after.is_some() {
                     let (http, channel) = (http.clone(), *channel);
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(120)).await;
-                        let _ = channel
-                            .edit_message(&http, message_id, EditMessage::new().components(vec![]))
-                            .await;
-                    });
-                }
-                if let Some(duration) = delete_after {
-                    let (http, channel) = (http.clone(), *channel);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(duration).await;
-                        let _ = channel.delete_message(&http, message_id).await;
+                        tokio::time::sleep(delete_after.unwrap_or(Duration::from_secs(120))).await;
+                        if delete_after.is_some() {
+                            let _ = channel.delete_message(&http, message_id).await;
+                        } else {
+                            let _ = channel
+                                .edit_message(
+                                    &http,
+                                    message_id,
+                                    EditMessage::new().components(vec![]),
+                                )
+                                .await;
+                        }
                     });
                 }
                 Ok(())
@@ -479,15 +471,10 @@ impl Reply {
                 sent: true,
             } if private => {
                 cmd.delete_response(&**http).await?;
-                let mut message = CreateInteractionResponseFollowup::new()
+                let message = CreateInteractionResponseFollowup::new()
                     .ephemeral(true)
-                    .allowed_mentions(none());
-                if let Some(t) = text {
-                    message = message.content(t);
-                }
-                if let Some(e) = embed {
-                    message = message.embed(e).components(rows);
-                }
+                    .allowed_mentions(none())
+                    .content(text.unwrap_or_default());
                 cmd.create_followup(&**http, message).await.map(drop)
             }
             Reply::Slash {
@@ -495,12 +482,9 @@ impl Reply {
                 cmd,
                 sent: true,
             } => {
-                let mut edit = EditInteractionResponse::new()
+                let edit = EditInteractionResponse::new()
                     .content(text.unwrap_or_default())
                     .allowed_mentions(none());
-                if let Some(e) = embed {
-                    edit = edit.embed(e).components(rows);
-                }
                 cmd.edit_response(&**http, edit).await.map(drop)
             }
             Reply::Slash { http, cmd, sent } => {
@@ -526,7 +510,7 @@ impl Bot {
     /// Runs a command and answers it. A slow one answers at once: a text command with what it's
     /// doing, changed as it goes, and a slash command with Discord's "thinking...".
     async fn answer(self: &Arc<Self>, ctx: &Context, name: &str, req: Request, mut reply: Reply) {
-        if !COMMANDS.contains(&name) {
+        if !COMMAND_NAMES.iter().any(|c| c == name) {
             return;
         }
         if let Err(why) = self.allowed(name, &req) {
@@ -554,9 +538,9 @@ impl Bot {
         let said = loop {
             tokio::select! {
                 said = &mut work => break said,
-                Ok(()) = changes.changed() => {
+                Ok(()) = changes.changed(), if text => {
                     let now = changes.borrow_and_update().clone();
-                    if text && let Err(e) = reply.show(now.into()).await {
+                    if let Err(e) = reply.show(now.into()).await {
                         warn!("{}: updating the answer to {name}: {e}", self.name);
                     }
                 }
@@ -619,28 +603,22 @@ impl Bot {
         if req.args.is_empty() {
             return private("Play what? Give me a link or something to search for.");
         }
-        let (Some(channel), mine) = self
-            .with_guild(req.guild, |g| {
-                let mine = self.user.get().and_then(|&me| g.channel_of(me));
-                Some((g.channel_of(req.user), mine))
-            })
-            .unwrap_or_default()
-        else {
+        let Some((channel, mine, busy, idle)) = self.with_guild(req.guild, |g| {
+            let channel = g.channel_of(req.user)?;
+            let mine = self.user.get().and_then(|&me| g.channel_of(me));
+            // busy: playing to people in another channel
+            let busy = mine
+                .filter(|&c| c != channel)
+                .filter(|&c| (g.current.is_some() || g.loading) && g.listeners(c) > 0);
+            Some((channel, mine, busy, g.current.is_none() && !g.loading))
+        }) else {
             return private("Join a voice channel first.");
         };
-        // busy: playing to people in another channel
-        let busy = self.with_guild(req.guild, |g| {
-            let mine = mine.filter(|&c| c != channel)?;
-            ((g.current.is_some() || g.loading) && g.listeners(mine) > 0).then_some(mine)
-        });
         if let Some(mine) = busy {
             return private(format!(
                 "I'm busy in <#{mine}>. Join there, or ask another bot."
             ));
         }
-        let idle = self
-            .with_guild(req.guild, |g| Some(g.current.is_none() && !g.loading))
-            .unwrap_or(true);
         let set = |text: &'static str| {
             status.send_replace(text.into());
         };
@@ -719,13 +697,13 @@ impl Bot {
         match place {
             0 => {
                 // answered once the audio is going
-                let handle =
-                    self.with_guild(req.guild, |g| Some(g.current.as_ref()?.handle.clone()));
-                if let Some(handle) = handle {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(15), handle.make_playable_async())
-                            .await;
-                }
+                let Some(handle) =
+                    self.with_guild(req.guild, |g| Some(g.current.as_ref()?.handle.clone()))
+                else {
+                    return private("Couldn't play that.");
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(15), handle.make_playable_async())
+                    .await;
                 // what started, now that a Spotify track has its YouTube page
                 let now = self
                     .with_guild(req.guild, |g| Some(describe(&g.current.as_ref()?.track)))
@@ -763,7 +741,7 @@ impl Bot {
         self.with_guild(guild, |g| {
             g.current.as_ref()?;
             let next = g.queue.front()?;
-            Some(!next.ready() && !next.on_spotify(finder))
+            Some(!next.ready() || next.on_spotify(finder) || g.eq != Preset::Off)
         })
         .unwrap_or(false)
     }
@@ -818,20 +796,34 @@ impl Bot {
         }
     }
 
-    async fn now_playing(&self, guild: GuildId) -> Option<String> {
-        let (handle, title, length, paused) = self.with_guild(guild, |g| {
-            let c = g.current.as_ref()?;
-            Some((c.handle.clone(), link(&c.track), c.track.length(), c.paused))
-        })?;
+    async fn position(&self, guild: GuildId, handle: &TrackHandle) -> Duration {
         let reported = handle
             .get_info()
             .await
             .map(|info| info.position)
             .unwrap_or_default();
-        let position = self
-            .with_guild(guild, |g| Some(g.current.as_ref()?.position(reported)))
-            .unwrap_or(reported);
-        let position = clock(position);
+        self.with_guild(guild, |g| Some(g.current.as_ref()?.position(reported)))
+            .unwrap_or(reported)
+    }
+
+    fn reset_position(&self, guild: GuildId, handle: &TrackHandle, at: Duration) {
+        self.with_guild(guild, |g| {
+            let c = g
+                .current
+                .as_mut()
+                .filter(|c| c.handle.uuid() == handle.uuid())?;
+            c.at = at;
+            c.started = Instant::now();
+            Some(())
+        });
+    }
+
+    async fn now_playing(&self, guild: GuildId) -> Option<String> {
+        let (handle, title, length, paused) = self.with_guild(guild, |g| {
+            let c = g.current.as_ref()?;
+            Some((c.handle.clone(), link(&c.track), c.track.length(), c.paused))
+        })?;
+        let position = clock(self.position(guild, &handle).await);
         let length = length
             .map(|d| format!(" / {}", clock(d)))
             .unwrap_or_default();
@@ -1016,14 +1008,7 @@ impl Bot {
         let to = match relative {
             None => time,
             Some(forward) => {
-                let reported = handle
-                    .get_info()
-                    .await
-                    .map(|i| i.position)
-                    .unwrap_or_default();
-                let now = self
-                    .with_guild(req.guild, |g| Some(g.current.as_ref()?.position(reported)))
-                    .unwrap_or(reported);
+                let now = self.position(req.guild, &handle).await;
                 // `+` panics on overflow, which aborts every bot
                 if forward {
                     now.saturating_add(time)
@@ -1037,17 +1022,7 @@ impl Bot {
         }
         match handle.seek(to).result_async().await {
             Ok(at) => {
-                self.with_guild(req.guild, |g| {
-                    if let Some(c) = g
-                        .current
-                        .as_mut()
-                        .filter(|c| c.handle.uuid() == handle.uuid())
-                    {
-                        c.at = at;
-                        c.started = Instant::now();
-                    }
-                    Some(())
-                });
+                self.reset_position(req.guild, &handle, at);
                 format!("Jumped to {}.", clock(at)).into()
             }
             Err(e) => {
@@ -1133,17 +1108,7 @@ impl Bot {
         self.refresh(guild);
         match handle.seek(Duration::ZERO).result_async().await {
             Ok(_) => {
-                self.with_guild(guild, |g| {
-                    if let Some(c) = g
-                        .current
-                        .as_mut()
-                        .filter(|c| c.handle.uuid() == handle.uuid())
-                    {
-                        c.at = Duration::ZERO;
-                        c.started = Instant::now();
-                    }
-                    Some(())
-                });
+                self.reset_position(guild, &handle, Duration::ZERO);
                 format!("Replaying {what}").into()
             }
             Err(e) => {
@@ -1366,16 +1331,11 @@ fn first_status(name: &str, args: &str) -> Option<String> {
         "play" => "Searching...",
         "prev" => "Going back...",
         "replay" => "Starting over...",
+        "seek" if !args.is_empty() => "Jumping...",
         "eq" if !args.is_empty() => "Setting the EQ...",
         _ => return None,
     };
     Some(text.into())
-}
-
-#[cfg(test)]
-fn command_name(command: &CreateCommand) -> String {
-    let json = serde_json::to_value(command).unwrap_or_default();
-    json["name"].as_str().unwrap_or_default().to_string()
 }
 
 /// Playback is controlled by whoever brought the bot in while they're in its channel, and
@@ -1467,19 +1427,10 @@ mod tests {
 
     #[test]
     fn command_lists_match() {
-        let names: Vec<String> = commands().iter().map(command_name).collect();
-        assert_eq!(names.len(), COMMANDS.len());
-        let listed = COMMANDS
-            .iter()
-            .chain(ALIASES.iter().map(|(_, n)| n))
-            .chain(OPEN);
-        for name in listed {
-            assert!(names.iter().any(|n| n == name), "{name} isn't a command");
-        }
-        for name in &names {
+        for name in ALIASES.iter().map(|(_, n)| n).chain(OPEN) {
             assert!(
-                COMMANDS.contains(&name.as_str()),
-                "{name} missing from COMMANDS"
+                COMMAND_NAMES.iter().any(|n| n == name),
+                "{name} isn't a command"
             );
         }
         let help = help("t.", true);

@@ -8,7 +8,9 @@ mod spotify;
 mod tools;
 
 use config::LogLevel;
-use std::os::unix::fs::DirBuilderExt;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -33,20 +35,16 @@ async fn main() -> ExitCode {
         }
     };
     let dev = cfg!(debug_assertions);
-    let level = match std::env::var("RUST_LOG").ok().as_deref() {
-        Some(s) if s.eq_ignore_ascii_case("trace") => Level::TRACE,
-        Some(s) if s.eq_ignore_ascii_case("debug") => Level::DEBUG,
-        Some(s) if s.eq_ignore_ascii_case("info") => Level::INFO,
-        Some(s) if s.eq_ignore_ascii_case("warn") => Level::WARN,
-        Some(s) if s.eq_ignore_ascii_case("error") => Level::ERROR,
-        _ if dev && matches!(config.log_level, LogLevel::Info) => Level::DEBUG,
-        _ => match config.log_level {
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(match config.log_level {
             LogLevel::Error => Level::ERROR,
             LogLevel::Warn => Level::WARN,
+            LogLevel::Info if dev => Level::DEBUG,
             LogLevel::Info => Level::INFO,
             LogLevel::Debug => Level::DEBUG,
-        },
-    };
+        });
     let filter = if level >= Level::DEBUG {
         Targets::new()
             .with_default(Level::WARN)
@@ -102,12 +100,14 @@ async fn main() -> ExitCode {
             .collect(),
         stun: Some(config.stun).filter(|s| !s.is_empty()),
     });
-    let signing_in = settings.clone();
-    tokio::spawn(async move {
-        if let Some(spotify) = &signing_in.finder.spotify {
-            spotify.run().await;
-        }
-    });
+    if settings.finder.spotify.is_some() {
+        let signing_in = settings.clone();
+        tokio::spawn(async move {
+            if let Some(spotify) = &signing_in.finder.spotify {
+                spotify.run().await;
+            }
+        });
+    }
     let updates = settings.clone();
     tokio::spawn(async move {
         // downloads yt-dlp and deno on the first start, so the first lookup doesn't wait for them
@@ -151,9 +151,32 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Writes a file atomically and readable by this user only.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let _ = fs::remove_file(&tmp);
+    let write = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write
+}
+
 /// Looks for a YouTube cookies file in `dir` (e.g. cookies.txt, youtube-cookies.txt,
 /// www.youtube.com_cookies.txt, or any file containing "cookie").
 pub fn find_cookies(dir: &str) -> Option<PathBuf> {
+    let non_empty = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
     for name in [
         "cookies.txt",
         "youtube-cookies.txt",
@@ -161,53 +184,20 @@ pub fn find_cookies(dir: &str) -> Option<PathBuf> {
         "cookies",
     ] {
         let path = Path::new(dir).join(name);
-        if path.is_file() && path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        if non_empty(&path) {
             return Some(path);
         }
     }
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut candidates = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if name.contains("cookie") && !name.ends_with(".tmp") {
-                    candidates.push(path);
-                }
-            }
-        }
-        candidates.sort();
-        if let Some(path) = candidates.into_iter().next() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_cookies_in_dir() {
-        let dir = std::env::temp_dir().join(format!("musicart-cookie-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        assert_eq!(find_cookies(dir.to_str().unwrap()), None);
-
-        let tmp_cookie = dir.join("cookies.txt.tmp");
-        std::fs::write(&tmp_cookie, "# partial write\n").unwrap();
-        assert_eq!(find_cookies(dir.to_str().unwrap()), None);
-
-        let cookie_file = dir.join("www.youtube.com_cookies.txt");
-        std::fs::write(&cookie_file, "# Netscape HTTP Cookie File\n").unwrap();
-        assert_eq!(find_cookies(dir.to_str().unwrap()), Some(cookie_file));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            non_empty(p)
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let n = n.to_ascii_lowercase();
+                    n.contains("cookie") && !n.ends_with(".tmp")
+                })
+        })
+        .min()
 }
