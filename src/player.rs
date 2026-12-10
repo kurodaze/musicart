@@ -33,8 +33,6 @@ pub struct Guild {
     pub eq: Preset,
     /// what played before, newest last
     pub history: VecDeque<Track>,
-    /// who brought the bot into voice
-    pub summoner: Option<UserId>,
     /// where play was last used, for track announcements
     pub announce_in: Option<ChannelId>,
     pub announcement: Option<(ChannelId, MessageId)>,
@@ -60,7 +58,6 @@ impl Default for Guild {
             looping: Loop::Off,
             eq: Preset::Off,
             history: VecDeque::new(),
-            summoner: None,
             announce_in: None,
             announcement: None,
         }
@@ -345,13 +342,20 @@ impl Bot {
         self.with_guild(guild, |g| {
             g.queue.clear();
             g.history.clear();
-            g.summoner = None;
             g.current = None;
             g.generation += 1;
             g.idle_since = None;
             g.looping = Loop::Off;
+            if let Some(&me) = self.user.get() {
+                g.voice.remove(&me);
+            }
             Some(())
         });
+        self.settings
+            .control
+            .lock()
+            .unwrap()
+            .left(guild, &self.name);
         if let Err(e) = self.songbird.remove(guild).await {
             warn!("{}: leaving voice: {e}", self.name);
         }

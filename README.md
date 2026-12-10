@@ -101,9 +101,10 @@ A command that has to look something up answers at once: a text command with wha
 
 ### DJ roles
 
-- Everyone can `play`, see the `queue` and `nowplaying`, check the `eq`, and `skip` or `remove` tracks they queued themselves.
+- Everyone can `play`, see the `queue` and `nowplaying`, check the `volume` and `eq`, and `skip` or `remove` tracks they queued themselves.
 - Whoever brought the bot into voice can control playback (and set the EQ) while they're in its channel. Once they leave, anyone in its channel can.
-- With `dj_role_ids` set, members with a DJ role can always do everything regardless of who summoned the bot or whether they are in voice.
+- Only one bot can be in a voice channel at a time, and non-DJs can only control one bot at a time.
+- With `dj_role_ids` set, members with a DJ role can always do everything regardless of who summoned the bot or whether they are in voice, including summoning another bot into an occupied channel and controlling multiple bots at once.
 
 Copy a role's ID with Developer Mode on (User Settings → Advanced), then right-click the role.
 

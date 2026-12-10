@@ -83,6 +83,13 @@ async fn main() -> ExitCode {
         tracing::debug!("no YouTube cookies found in data/");
     }
 
+    let dj_roles: Vec<_> = config
+        .dj_role_ids
+        .into_iter()
+        .filter(|&id| id != 0)
+        .map(serenity::all::RoleId::new)
+        .collect();
+    let control = std::sync::Mutex::new(bot::Control::new(!dj_roles.is_empty()));
     let settings = Arc::new(bot::Settings {
         finder: source::Finder::new(
             ytdlp,
@@ -92,13 +99,9 @@ async fn main() -> ExitCode {
         idle_timeout: Duration::from_secs(config.idle_timeout),
         track_status: config.track_status,
         announce_tracks: config.announce_tracks,
-        dj_roles: config
-            .dj_role_ids
-            .into_iter()
-            .filter(|&id| id != 0)
-            .map(serenity::all::RoleId::new)
-            .collect(),
+        dj_roles,
         stun: Some(config.stun).filter(|s| !s.is_empty()),
+        control,
     });
     if settings.finder.spotify.is_some() {
         let signing_in = settings.clone();

@@ -17,7 +17,7 @@ use serenity::async_trait;
 use songbird::driver::Bitrate;
 use songbird::tracks::TrackHandle;
 use songbird::{SerenityInit, Songbird};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -36,6 +36,341 @@ pub struct Settings {
     /// empty = everyone controls playback
     pub dj_roles: Vec<RoleId>,
     pub stun: Option<String>,
+    /// voice channel presence and playback control shared across all bots
+    pub control: Mutex<Control>,
+}
+
+/// Coordinates voice channel occupancy and playback control across every bot in this process.
+pub struct Control {
+    has_dj: bool,
+    /// each bot's Discord user ID, once logged in
+    users: HashMap<String, UserId>,
+    /// per-guild state for each bot, keyed by bot name
+    guilds: HashMap<GuildId, BTreeMap<String, BotState>>,
+    next_token: u64,
+}
+
+#[derive(Default)]
+struct BotState {
+    /// voice channel the bot is currently in
+    channel: Option<ChannelId>,
+    /// pending join while `play` is connecting/looking up: `(token, channel, summoner)`
+    joining: Option<(u64, ChannelId, UserId)>,
+    /// who brought the bot into voice
+    summoner: Option<UserId>,
+    /// non-DJs who have controlled this bot in its current channel while its summoner was away
+    controllers: HashSet<UserId>,
+}
+
+impl BotState {
+    fn effective_channel(&self) -> Option<ChannelId> {
+        self.joining.map(|(_, c, _)| c).or(self.channel)
+    }
+
+    fn effective_summoner(&self) -> Option<UserId> {
+        self.joining.map(|(_, _, u)| u).or(self.summoner)
+    }
+}
+
+impl Control {
+    pub fn new(has_dj: bool) -> Self {
+        Self {
+            has_dj,
+            users: HashMap::new(),
+            guilds: HashMap::new(),
+            next_token: 0,
+        }
+    }
+
+    pub fn set_user(&mut self, bot: &str, user: UserId) {
+        self.users.insert(bot.into(), user);
+    }
+
+    fn state(&self, guild: GuildId, bot: &str) -> Option<&BotState> {
+        self.guilds.get(&guild)?.get(bot)
+    }
+
+    fn state_mut(&mut self, guild: GuildId, bot: &str) -> &mut BotState {
+        self.guilds
+            .entry(guild)
+            .or_default()
+            .entry(bot.into())
+            .or_default()
+    }
+
+    fn state_mut_existing(&mut self, guild: GuildId, bot: &str) -> Option<&mut BotState> {
+        self.guilds.get_mut(&guild)?.get_mut(bot)
+    }
+
+    fn bot_label(&self, bot: &str) -> String {
+        match self.users.get(bot) {
+            Some(id) => format!("<@{id}>"),
+            None => bot.to_string(),
+        }
+    }
+
+    /// Another bot already in or joining `channel` in `guild`.
+    fn other_in_channel(
+        &self,
+        guild: GuildId,
+        except_bot: &str,
+        channel: ChannelId,
+    ) -> Option<&str> {
+        let bots = self.guilds.get(&guild)?;
+        bots.iter()
+            .find(|(name, state)| {
+                name.as_str() != except_bot && state.effective_channel() == Some(channel)
+            })
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Another bot in `guild` that `user` is currently controlling in their voice channel.
+    fn controlling_other(
+        &self,
+        guild: GuildId,
+        except_bot: &str,
+        user: UserId,
+        user_in: Option<ChannelId>,
+        channel_of: &impl Fn(UserId) -> Option<ChannelId>,
+    ) -> Option<&str> {
+        let user_ch = user_in?;
+        let bots = self.guilds.get(&guild)?;
+        for (name, state) in bots {
+            if name == except_bot {
+                continue;
+            }
+            let Some(ch) = state.effective_channel() else {
+                continue;
+            };
+            if ch != user_ch {
+                continue;
+            }
+            let summoner_here = state
+                .effective_summoner()
+                .filter(|&s| channel_of(s) == Some(ch));
+            let controlling = match summoner_here {
+                Some(s) => s == user,
+                None => state.controllers.contains(&user),
+            };
+            if controlling {
+                return Some(name.as_str());
+            }
+        }
+        None
+    }
+
+    /// Releases `user`'s summoner and controller ownership on every other bot in `guild`.
+    fn release_other(&mut self, guild: GuildId, keep_bot: &str, user: UserId) {
+        let Some(bots) = self.guilds.get_mut(&guild) else {
+            return;
+        };
+        for (name, state) in bots {
+            if name == keep_bot {
+                continue;
+            }
+            if state.summoner == Some(user) {
+                state.summoner = None;
+            }
+            state.controllers.remove(&user);
+        }
+    }
+
+    /// Checks whether `bot` may join `channel` and reserves the join until `finish_join` or
+    /// `cancel_join`. Returns `Ok(None)` if `bot` is already joining `channel`.
+    pub fn begin_join(
+        &mut self,
+        guild: GuildId,
+        bot: &str,
+        channel: ChannelId,
+        user: UserId,
+        busy: Option<ChannelId>,
+        is_dj: bool,
+    ) -> Result<Option<u64>, String> {
+        if !is_dj && let Some(other) = self.other_in_channel(guild, bot, channel) {
+            let label = self.bot_label(other);
+            return Err(match self.has_dj {
+                true => format!(
+                    "{label} is already in <#{channel}>. Only DJs can bring another bot in."
+                ),
+                false => format!(
+                    "{label} is already in <#{channel}>. Only one bot can be in a voice channel."
+                ),
+            });
+        }
+        if let Some(mine) = busy {
+            return Err(format!(
+                "I'm busy in <#{mine}>. Join there, or ask another bot."
+            ));
+        }
+        if let Some((_, joining_ch, _)) = self.state(guild, bot).and_then(|s| s.joining) {
+            if joining_ch != channel {
+                return Err(format!(
+                    "I'm busy in <#{joining_ch}>. Join there, or ask another bot."
+                ));
+            }
+            return Ok(None);
+        }
+        let token = self.next_token;
+        self.next_token += 1;
+        self.state_mut(guild, bot).joining = Some((token, channel, user));
+        Ok(Some(token))
+    }
+
+    pub fn finish_join(
+        &mut self,
+        guild: GuildId,
+        bot: &str,
+        token: u64,
+        channel: ChannelId,
+        user: UserId,
+        is_dj: bool,
+    ) {
+        let Some(state) = self.state_mut_existing(guild, bot) else {
+            return;
+        };
+        if !state.joining.is_some_and(|(t, _, _)| t == token) {
+            return;
+        }
+        state.joining = None;
+        state.channel = Some(channel);
+        state.summoner = Some(user);
+        state.controllers.clear();
+        if !is_dj {
+            self.release_other(guild, bot, user);
+        }
+    }
+
+    pub fn cancel_join(&mut self, guild: GuildId, bot: &str, token: u64) {
+        if let Some(state) = self.state_mut_existing(guild, bot)
+            && state.joining.is_some_and(|(t, _, _)| t == token)
+        {
+            state.joining = None;
+        }
+    }
+
+    /// Checks whether non-DJ `user` may control `bot`, enforces single-bot control, and records
+    /// `user` as controlling `bot` (releasing any other bot they previously owned).
+    pub fn authorize(
+        &mut self,
+        guild: GuildId,
+        bot: &str,
+        user: UserId,
+        channel_of: impl Fn(UserId) -> Option<ChannelId>,
+    ) -> Result<(), String> {
+        let user_in = channel_of(user);
+        let (bot_ch, summoner_here) = self
+            .state(guild, bot)
+            .map(|s| {
+                let ch = s.effective_channel();
+                let summoner = s
+                    .effective_summoner()
+                    .filter(|&u| ch.is_some() && channel_of(u) == ch);
+                (ch, summoner)
+            })
+            .unwrap_or((None, None));
+        may_control(user, false, bot_ch, user_in, summoner_here, self.has_dj)?;
+        if let Some(other) = self.controlling_other(guild, bot, user, user_in, &channel_of) {
+            let label = self.bot_label(other);
+            return Err(match self.has_dj {
+                true => format!(
+                    "You're already controlling {label}. Only DJs can control more than one bot at a time."
+                ),
+                false => format!(
+                    "You're already controlling {label}. You can only control one bot at a time."
+                ),
+            });
+        }
+        if bot_ch.is_some() {
+            if summoner_here != Some(user) {
+                self.state_mut(guild, bot).controllers.insert(user);
+            }
+            self.release_other(guild, bot, user);
+        }
+        Ok(())
+    }
+
+    pub fn bot_voice_changed(&mut self, guild: GuildId, bot: &str, channel: Option<ChannelId>) {
+        match channel {
+            Some(ch) => {
+                let state = self.state_mut(guild, bot);
+                if state.channel.is_some_and(|old| old != ch) {
+                    state.controllers.clear();
+                }
+                state.channel = Some(ch);
+            }
+            None => {
+                if let Some(state) = self.state_mut_existing(guild, bot) {
+                    state.channel = None;
+                    state.summoner = None;
+                    state.controllers.clear();
+                }
+            }
+        }
+    }
+
+    pub fn user_voice_changed(
+        &mut self,
+        guild: GuildId,
+        bot: &str,
+        user: UserId,
+        channel: Option<ChannelId>,
+    ) {
+        if let Some(state) = self.state_mut_existing(guild, bot)
+            && state.channel.is_some_and(|bot_ch| channel != Some(bot_ch))
+        {
+            state.controllers.remove(&user);
+        }
+    }
+
+    pub fn left(&mut self, guild: GuildId, bot: &str) {
+        if let Some(state) = self.state_mut_existing(guild, bot) {
+            state.channel = None;
+            state.joining = None;
+            state.summoner = None;
+            state.controllers.clear();
+        }
+    }
+
+    pub fn guild_deleted(&mut self, guild: GuildId, bot: &str) {
+        if let Some(bots) = self.guilds.get_mut(&guild) {
+            bots.remove(bot);
+            if bots.is_empty() {
+                self.guilds.remove(&guild);
+            }
+        }
+    }
+}
+
+/// Releases a pending join reservation if `play` fails or is cancelled before finishing.
+struct JoinGuard {
+    settings: Arc<Settings>,
+    guild: GuildId,
+    bot: String,
+    token: Option<u64>,
+}
+
+impl JoinGuard {
+    fn finish(mut self, channel: ChannelId, user: UserId, is_dj: bool) {
+        if let Some(token) = self.token.take() {
+            self.settings
+                .control
+                .lock()
+                .unwrap()
+                .finish_join(self.guild, &self.bot, token, channel, user, is_dj);
+        }
+    }
+}
+
+impl Drop for JoinGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.settings
+                .control
+                .lock()
+                .unwrap()
+                .cancel_join(self.guild, &self.bot, token);
+        }
+    }
 }
 
 pub struct Bot {
@@ -211,6 +546,11 @@ impl EventHandler for Handler {
             ready.guilds.len()
         );
         let first_ready = bot.user.set(ready.user.id).is_ok();
+        bot.settings
+            .control
+            .lock()
+            .unwrap()
+            .set_user(&bot.name, ready.user.id);
         let _ = bot.shard.set(ctx.shard.clone());
         let _ = bot.http.set(ctx.http.clone());
         if first_ready && let Err(e) = Command::set_global_commands(&ctx.http, commands()).await {
@@ -220,17 +560,29 @@ impl EventHandler for Handler {
 
     async fn guild_create(&self, _: Context, guild: serenity::all::Guild, _: Option<bool>) {
         let is_bot = |user| guild.members.get(user).is_some_and(|m| m.user.bot);
-        let voice = guild
+        let voice: HashMap<_, _> = guild
             .voice_states
             .iter()
-            .filter_map(|(user, v)| Some((*user, (v.channel_id?, is_bot(user)))));
+            .filter_map(|(user, v)| Some((*user, (v.channel_id?, is_bot(user)))))
+            .collect();
+        let mine = self
+            .0
+            .user
+            .get()
+            .and_then(|me| voice.get(me).map(|&(c, _)| c));
         self.0
             .guilds
             .lock()
             .unwrap()
             .entry(guild.id)
             .or_default()
-            .voice = voice.collect();
+            .voice = voice;
+        self.0
+            .settings
+            .control
+            .lock()
+            .unwrap()
+            .bot_voice_changed(guild.id, &self.0.name, mine);
     }
 
     async fn guild_delete(
@@ -241,6 +593,12 @@ impl EventHandler for Handler {
     ) {
         if !guild.unavailable {
             self.0.guilds.lock().unwrap().remove(&guild.id);
+            self.0
+                .settings
+                .control
+                .lock()
+                .unwrap()
+                .guild_deleted(guild.id, &self.0.name);
         }
     }
 
@@ -248,13 +606,22 @@ impl EventHandler for Handler {
         let bot = &self.0;
         let Some(guild) = new.guild_id else { return };
         let is_bot = new.member.as_ref().is_some_and(|m| m.user.bot);
+        let is_me = bot.user.get() == Some(&new.user_id);
         let gone = bot.with_guild(guild, |g| {
             match new.channel_id {
                 Some(channel) => g.voice.insert(new.user_id, (channel, is_bot)),
                 None => g.voice.remove(&new.user_id),
             };
-            Some(new.channel_id.is_none() && bot.user.get() == Some(&new.user_id))
+            Some(new.channel_id.is_none() && is_me)
         });
+        {
+            let mut control = bot.settings.control.lock().unwrap();
+            if is_me {
+                control.bot_voice_changed(guild, &bot.name, new.channel_id);
+            } else {
+                control.user_voice_changed(guild, &bot.name, new.user_id, new.channel_id);
+            }
+        }
         // kicked from voice: drop the queue too
         if gone == Some(true) && bot.songbird.get(guild).is_some() {
             bot.leave(guild).await;
@@ -599,10 +966,15 @@ impl Bot {
         })
     }
 
+    fn is_dj(&self, req: &Request) -> bool {
+        req.roles.iter().any(|r| self.settings.dj_roles.contains(r))
+    }
+
     async fn play(self: &Arc<Self>, req: Request, status: &watch::Sender<String>) -> Said {
         if req.args.is_empty() {
             return private("Play what? Give me a link or something to search for.");
         }
+        let is_dj = self.is_dj(&req);
         let Some((channel, mine, busy, idle)) = self.with_guild(req.guild, |g| {
             let channel = g.channel_of(req.user)?;
             let mine = self.user.get().and_then(|&me| g.channel_of(me));
@@ -614,11 +986,25 @@ impl Bot {
         }) else {
             return private("Join a voice channel first.");
         };
-        if let Some(mine) = busy {
-            return private(format!(
-                "I'm busy in <#{mine}>. Join there, or ask another bot."
-            ));
-        }
+        let guard = if mine != Some(channel) {
+            let reserved = self
+                .settings
+                .control
+                .lock()
+                .unwrap()
+                .begin_join(req.guild, &self.name, channel, req.user, busy, is_dj);
+            match reserved {
+                Ok(token) => token.map(|t| JoinGuard {
+                    settings: self.settings.clone(),
+                    guild: req.guild,
+                    bot: self.name.clone(),
+                    token: Some(t),
+                }),
+                Err(why) => return private(why),
+            }
+        } else {
+            None
+        };
         let set = |text: &'static str| {
             status.send_replace(text.into());
         };
@@ -670,13 +1056,30 @@ impl Bot {
             warn!("{}: joining voice: {e}", self.name);
             return private("Couldn't join your voice channel.");
         }
+        // disconnected or moved while the lookup was running
+        let still_in = match self.songbird.get(req.guild) {
+            Some(call) => call.lock().await.current_channel() == Some(channel.into()),
+            None => false,
+        };
+        if !still_in {
+            return private("Couldn't play that.");
+        }
         self.with_guild(req.guild, |g| {
-            if mine != Some(channel) {
-                g.summoner = Some(req.user);
+            if let Some(&me) = self.user.get() {
+                g.voice.insert(me, (channel, true));
             }
             g.announce_in = Some(req.channel);
             Some(())
         });
+        if let Some(guard) = guard {
+            guard.finish(channel, req.user, is_dj);
+        } else {
+            self.settings.control.lock().unwrap().bot_voice_changed(
+                req.guild,
+                &self.name,
+                Some(channel),
+            );
+        }
         if idle {
             set("Starting...");
         }
@@ -1054,42 +1457,38 @@ impl Bot {
     }
 
     /// Playback is controlled by the summoner while they're in voice, or anyone in voice if they
-    /// left, and by DJs regardless. Everyone can still play, look, and skip or remove their own
-    /// tracks.
+    /// left, and by DJs regardless. Non-DJs can only control one bot at a time. Everyone can still
+    /// play, look, and skip or remove their own tracks.
     fn allowed(&self, name: &str, req: &Request) -> Result<(), String> {
-        let dj = &self.settings.dj_roles;
         if OPEN.contains(&name)
-            || (name == "eq" && req.args.is_empty())
-            || req.roles.iter().any(|r| dj.contains(r))
+            || ((name == "eq" || name == "volume") && req.args.is_empty())
+            || self.is_dj(req)
         {
             return Ok(());
         }
-        self.with_guild(req.guild, |g| {
-            let mine = |t: &source::Track| t.requester == Some(req.user);
-            let own = match name {
-                "skip" => g.current.as_ref().is_some_and(|c| mine(&c.track)),
-                "remove" => req
-                    .args
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| g.queue.get(n.checked_sub(1)?))
-                    .is_some_and(mine),
-                _ => false,
-            };
-            let bot = self.user.get().and_then(|&me| g.channel_of(me));
-            let summoner = g
-                .summoner
-                .filter(|&s| bot.is_some() && g.channel_of(s) == bot);
-            Some(may_control(
-                req.user,
-                own,
-                bot,
-                g.channel_of(req.user),
-                summoner,
-                !dj.is_empty(),
-            ))
-        })
-        .unwrap_or(Ok(()))
+        let guilds = self.guilds.lock().unwrap();
+        let Some(g) = guilds.get(&req.guild) else {
+            return Ok(());
+        };
+        let mine = |t: &source::Track| t.requester == Some(req.user);
+        let own = match name {
+            "skip" => g.current.as_ref().is_some_and(|c| mine(&c.track)),
+            "remove" => req
+                .args
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| g.queue.get(n.checked_sub(1)?))
+                .is_some_and(mine),
+            _ => false,
+        };
+        if own {
+            return Ok(());
+        }
+        self.settings
+            .control
+            .lock()
+            .unwrap()
+            .authorize(req.guild, &self.name, req.user, |u| g.channel_of(u))
     }
 
     /// Starts the current track over, or plays the last one again when nothing is playing.
@@ -1311,9 +1710,9 @@ fn help(prefix: &str, dj: bool) -> String {
         let _ = write!(text, "\n`{usage}`{aliases}: {description}");
     }
     if dj {
-        text.push_str("\nOnly DJs, and whoever brought me in while they're in my channel, can control playback. Everyone can play, see the queue, and skip or remove their own tracks.");
+        text.push_str("\nOnly DJs, and whoever brought me in while they're in my channel, can control playback. Only DJs can bring another bot into an occupied channel or control more than one bot at a time. Everyone can play, see the queue, and skip or remove their own tracks.");
     } else {
-        text.push_str("\nWhoever brought me in while they're in my channel can control playback. Everyone can play, see the queue, and skip or remove their own tracks.");
+        text.push_str("\nWhoever brought me in while they're in my channel can control playback. Only one bot can be in a channel, and you can only control one bot at a time. Everyone can play, see the queue, and skip or remove their own tracks.");
     }
     text
 }
@@ -1423,6 +1822,101 @@ mod tests {
         assert!(may_control(me, false, Some(here), Some(there), None, false).is_err());
         assert!(may_control(me, false, Some(here), None, Some(me), false).is_err());
         assert!(may_control(me, true, Some(here), Some(there), Some(them), false).is_ok());
+    }
+
+    #[test]
+    fn multi_bot_rules() {
+        let guild = GuildId::new(1);
+        let (vc1, vc2) = (ChannelId::new(10), ChannelId::new(20));
+        let (alice, bob, carol, dj) = (
+            UserId::new(1),
+            UserId::new(2),
+            UserId::new(3),
+            UserId::new(4),
+        );
+        let join = |c: &mut Control, bot: &str, vc, user, is_dj| {
+            let tok = c
+                .begin_join(guild, bot, vc, user, None, is_dj)
+                .unwrap()
+                .unwrap();
+            c.finish_join(guild, bot, tok, vc, user, is_dj);
+        };
+        let auth = |c: &mut Control, v: &HashMap<UserId, ChannelId>, bot: &str, user| {
+            c.authorize(guild, bot, user, |u| v.get(&u).copied())
+        };
+
+        let mut c = Control::new(true);
+
+        // in-flight join blocks a concurrent non-DJ summon into the same VC; cancelling frees it
+        let tok = c
+            .begin_join(guild, "destiny", vc1, alice, None, false)
+            .unwrap()
+            .unwrap();
+        assert!(c.begin_join(guild, "titan", vc1, bob, None, false).is_err());
+        c.cancel_join(guild, "destiny", tok);
+
+        // leave during lookup must not resurrect stale channel state on finish_join
+        let stale = c
+            .begin_join(guild, "destiny", vc1, alice, None, false)
+            .unwrap()
+            .unwrap();
+        c.left(guild, "destiny");
+        c.finish_join(guild, "destiny", stale, vc1, alice, false);
+        assert!(c.begin_join(guild, "titan", vc1, bob, None, false).is_ok());
+        c.left(guild, "titan");
+
+        // Bob summons destiny in VC1; non-DJ can't bring titan in, DJ can; 3rd bot still blocked for non-DJ
+        join(&mut c, "destiny", vc1, bob, false);
+        assert!(
+            c.begin_join(guild, "titan", vc1, alice, None, false)
+                .is_err()
+        );
+        join(&mut c, "titan", vc1, dj, true);
+        assert!(
+            c.begin_join(guild, "third", vc1, alice, None, false)
+                .is_err()
+        );
+
+        let mut voice = HashMap::from([(alice, vc1), (bob, vc1), (carol, vc1), (dj, vc1)]);
+
+        // DJ leaves VC1: titan is unclaimed, but Bob controls destiny so he can't control titan or an idle bot
+        voice.remove(&dj);
+        c.user_voice_changed(guild, "titan", dj, None);
+        assert!(auth(&mut c, &voice, "destiny", bob).is_ok());
+        assert!(auth(&mut c, &voice, "titan", bob).is_err());
+        assert!(auth(&mut c, &voice, "third", bob).is_err());
+
+        // Alice (not controlling destiny) takes titan; when Bob leaves, Alice can't also control destiny
+        assert!(auth(&mut c, &voice, "titan", alice).is_ok());
+        voice.remove(&bob);
+        c.user_voice_changed(guild, "destiny", bob, None);
+        assert!(auth(&mut c, &voice, "destiny", alice).is_err());
+
+        // Carol can control destiny, locking her out of titan; Bob returning frees Carol to control titan
+        assert!(auth(&mut c, &voice, "destiny", carol).is_ok());
+        assert!(auth(&mut c, &voice, "titan", carol).is_err());
+        voice.insert(bob, vc1);
+        assert!(auth(&mut c, &voice, "destiny", carol).is_err());
+        assert!(auth(&mut c, &voice, "titan", carol).is_ok());
+        voice.remove(&bob);
+        assert!(auth(&mut c, &voice, "destiny", carol).is_err());
+
+        // Leaving VC1 and rejoining releases Alice's unclaimed lock on titan
+        voice.remove(&alice);
+        c.user_voice_changed(guild, "titan", alice, None);
+        voice.insert(alice, vc1);
+        assert!(auth(&mut c, &voice, "destiny", alice).is_ok());
+        assert!(auth(&mut c, &voice, "titan", alice).is_err());
+
+        // Bob moves to VC2 and summons third: allowed and releases his summoner ownership of destiny
+        voice.insert(bob, vc2);
+        join(&mut c, "third", vc2, bob, false);
+        voice.insert(bob, vc1);
+        assert!(auth(&mut c, &voice, "destiny", alice).is_ok());
+
+        // Disconnecting destiny lets Alice control titan again
+        c.left(guild, "destiny");
+        assert!(auth(&mut c, &voice, "titan", alice).is_ok());
     }
 
     #[test]
